@@ -1,6 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { PublicKey } from '@solana/web3.js';
 import { RedisService } from '../redis/redis.service';
 import { EvmProvider } from '../blockchain/providers/evm.provider';
 import { SolanaProvider } from '../blockchain/providers/solana.provider';
@@ -11,7 +12,9 @@ import { MetaplexProvider } from '../blockchain/providers/metaplex.provider';
 import { WatchWalletDto } from './dto/watch-wallet.dto';
 import {
   WalletBalance,
+  Transaction,
   TransactionList,
+  WatchedWallet,
   WatchedWalletWithBalance,
   BalanceAlert,
   TokenBalance,
@@ -22,79 +25,17 @@ import {
   WalletBalanceChangedEvent,
 } from './events/wallet-balance-changed.event';
 import { formatBalance, hasBalanceChanged } from '../utils/decimal.utils';
+import { z } from 'zod';
+import {
+  WalletBalanceCacheSchema,
+  TransactionListCacheSchema,
+  WatchedWalletCacheSchema,
+  BalanceAlertCacheSchema,
+  TokenBalanceCacheSchema,
+  NftItemCacheSchema,
+} from './schemas/redis-cache.schema';
 
-// ─── Library reference ────────────────────────────────────────────────────────
-//
-// ── Native balance ──────────────────────────────────────────
-//
-// ethers.js (this.evm):
-//   const raw = await this.evm.provider.getBalance(address)     // BigInt in wei
-//   formatBalance(raw, this.evm.config.decimals)
-//
-// web3.js (this.web3) — classic alternative:
-//   const raw = await this.web3.instance.eth.getBalance(address) // BigInt in wei
-//   formatBalance(raw, 18)
-//
-// Solana (this.sol):
-//   const pk  = new PublicKey(address)
-//   const raw = await this.sol.connection.getBalance(pk)         // number in lamports
-//   formatBalance(raw, this.sol.decimals)
-//
-// TON (this.ton):
-//   const addr    = this.ton.parseAddress(address)
-//   const raw     = await this.ton.client.getBalance(addr)       // BigInt in nanoTON
-//   formatBalance(raw, this.ton.decimals)
-//
-// ── Transactions ─────────────────────────────────────────────
-//
-// EVM Explorer API (Etherscan / BscScan / Polygonscan):
-//   GET <this.evm.config.explorerApiUrl>
-//     ?module=account&action=txlist
-//     &address=<address>&sort=desc&page=1&offset=<limit>
-//     &apikey=<this.evm.explorerApiKey>
-//
-// Solana:
-//   const pk = new PublicKey(address)
-//   await this.sol.connection.getSignaturesForAddress(pk, { limit })
-//   → array of ConfirmedSignatureInfo
-//
-// ── Tokens & NFTs (Moralis — works for EVM and Solana) ───────
-//
-// EVM tokens:
-//   const res = await this.moralis.sdk.EvmApi.token.getWalletTokenBalances({
-//     address, chain: this.moralis.evmChainId,
-//   })
-//   res.result → array with .token.name, .token.symbol, .value, .token.decimals
-//
-// Solana tokens:
-//   const res = await this.moralis.sdk.SolApi.account.getSPLs({ address, network: 'mainnet' })
-//
-// EVM NFTs:
-//   const res = await this.moralis.sdk.EvmApi.nft.getWalletNFTs({
-//     address, chain: this.moralis.evmChainId,
-//   })
-//   res.result → array with .nft.contractAddress, .nft.name, .tokenId
-//
-// Solana NFTs via Metaplex (this.metaplex):
-//   const owner = new PublicKey(address)
-//   const nfts  = await this.metaplex.sdk.nfts().findAllByOwner({ owner })
-//   nfts → array of Metadata: .name, .symbol, .mintAddress
-//
-// ── Utilities ────────────────────────────────────────────────
-//
-// Decimal.js (decimal.utils.ts):
-//   formatBalance(raw, decimals, dp?)       — wei/lamports → human-readable string
-//   hasBalanceChanged(prev, curr, threshold?) — detect meaningful balance change
-//
-// EventEmitter2 (this.events):
-//   this.events.emit(WALLET_BALANCE_CHANGED, payload: WalletBalanceChangedEvent)
-//
-// Redis:
-//   this.redis.get / set / hset / hgetall / lrange / lpush / ltrim
-//
-// ─────────────────────────────────────────────────────────────────────────────
-
-const CACHE_KEYS = {
+export const CACHE_KEYS = {
   balance: (address: string) => `balance:${address}`,
   transactions: (address: string, limit: number) => `txs:${address}:${limit}`,
   tokens: (address: string) => `tokens:${address}`,
@@ -104,7 +45,7 @@ const CACHE_KEYS = {
   alerts: 'wallet:alerts',
 };
 
-const CACHE_TTL = {
+export const CACHE_TTL = {
   balance: 30,      // seconds
   transactions: 60, // seconds
   tokens: 120,      // seconds
@@ -113,6 +54,7 @@ const CACHE_TTL = {
 
 @Injectable()
 export class WalletService {
+  private readonly logger = new Logger(WalletService.name);
   private readonly network: string;
 
   constructor(
@@ -145,7 +87,28 @@ export class WalletService {
   //   7. Return with cached: false
   // ─────────────────────────────────────────────────────────────────────────
   async getBalance(address: string): Promise<WalletBalance> {
-    throw new Error('Not implemented');
+    const key = CACHE_KEYS.balance(address);
+    const cached = await this.redis.get(key);
+
+    if (cached) {
+      const parsed = WalletBalanceCacheSchema.parse(JSON.parse(cached));
+      return { ...parsed, cached: true };
+    }
+
+    const pk = new PublicKey(address);
+    const rawLamports = await this.sol.connection.getBalance(pk);
+    const balance = formatBalance(rawLamports, this.sol.decimals);
+
+    const result: WalletBalance = {
+      address,
+      balance,
+      symbol: this.sol.symbol,
+      network: this.network,
+      cached: false,
+    };
+
+    await this.redis.set(key, JSON.stringify(result), CACHE_TTL.balance);
+    return result;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -161,7 +124,66 @@ export class WalletService {
   //   7. Return TransactionList with cached: false
   // ─────────────────────────────────────────────────────────────────────────
   async getTransactions(address: string, limit = 10): Promise<TransactionList> {
-    throw new Error('Not implemented');
+    const key = CACHE_KEYS.transactions(address, limit);
+    const cached = await this.redis.get(key);
+
+    if (cached) {
+      const parsed = TransactionListCacheSchema.parse(JSON.parse(cached));
+      return { ...parsed, cached: true };
+    }
+
+    const pk = new PublicKey(address);
+    const signatures = await this.sol.connection.getSignaturesForAddress(pk, { limit });
+
+    const parsedTxs = await this.sol.connection.getParsedTransactions(
+      signatures.map((s) => s.signature),
+      { maxSupportedTransactionVersion: 0 },
+    );
+
+    const transactions: Transaction[] = signatures.map((sig, i) => {
+      const parsed = parsedTxs[i];
+      let from = address;
+      let to = '';
+      let value = '0';
+
+      if (parsed) {
+        const instructions = parsed.transaction.message.instructions;
+        for (const ix of instructions) {
+          if (
+            'parsed' in ix &&
+            ix.parsed?.type === 'transfer' &&
+            ix.program === 'system'
+          ) {
+            from = ix.parsed.info.source ?? address;
+            to = ix.parsed.info.destination ?? '';
+            value = formatBalance(
+              Number(ix.parsed.info.lamports ?? 0),
+              this.sol.decimals,
+            );
+            break;
+          }
+        }
+      }
+
+      return {
+        hash: sig.signature,
+        from,
+        to,
+        value,
+        timestamp: sig.blockTime ?? 0,
+        status: sig.err ? ('failed' as const) : ('success' as const),
+      };
+    });
+
+    const result: TransactionList = {
+      address,
+      transactions,
+      network: this.network,
+      cached: false,
+    };
+
+    await this.redis.set(key, JSON.stringify(result), CACHE_TTL.transactions);
+    return result;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -173,8 +195,22 @@ export class WalletService {
   //
   // Return: { success: true, address: dto.address }
   // ─────────────────────────────────────────────────────────────────────────
-  async watchWallet(dto: WatchWalletDto): Promise<{ success: boolean; address: string }> {
-    throw new Error('Not implemented');
+  async watchWallet(
+    dto: WatchWalletDto,
+  ): Promise<{ success: boolean; address: string }> {
+    const entry: WatchedWallet = {
+      address: dto.address,
+      label: dto.label,
+      addedAt: Date.now(),
+    };
+
+    await this.redis.hset(
+      CACHE_KEYS.watchlist,
+      dto.address,
+      JSON.stringify(entry),
+    );
+
+    return { success: true, address: dto.address };
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -195,7 +231,48 @@ export class WalletService {
   //   7. Return WatchedWalletWithBalance[]
   // ─────────────────────────────────────────────────────────────────────────
   async getWatchedWallets(): Promise<WatchedWalletWithBalance[]> {
-    throw new Error('Not implemented');
+    const all = await this.redis.hgetall(CACHE_KEYS.watchlist);
+
+    if (!all || Object.keys(all).length === 0) {
+      return [];
+    }
+
+    const results: WatchedWalletWithBalance[] = [];
+
+    for (const [, raw] of Object.entries(all)) {
+      const wallet = WatchedWalletCacheSchema.parse(JSON.parse(raw));
+      const { balance, symbol } = await this.getBalance(wallet.address);
+
+      const previousBalance = await this.redis.get(
+        CACHE_KEYS.lastBalance(wallet.address),
+      );
+
+      if (
+        previousBalance !== null &&
+        hasBalanceChanged(previousBalance, balance)
+      ) {
+        this.events.emit(WALLET_BALANCE_CHANGED, {
+          address: wallet.address,
+          network: this.network,
+          symbol,
+          previousBalance,
+          currentBalance: balance,
+          detectedAt: Date.now(),
+        } as WalletBalanceChangedEvent);
+      }
+
+      await this.redis.set(CACHE_KEYS.lastBalance(wallet.address), balance);
+
+      results.push({
+        address: wallet.address,
+        label: wallet.label,
+        addedAt: wallet.addedAt,
+        balance,
+        symbol,
+      });
+    }
+
+    return results;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -205,7 +282,8 @@ export class WalletService {
   //   2. return raw.map(item => JSON.parse(item) as BalanceAlert)
   // ─────────────────────────────────────────────────────────────────────────
   async getAlerts(): Promise<BalanceAlert[]> {
-    throw new Error('Not implemented');
+    const raw = await this.redis.lrange(CACHE_KEYS.alerts, 0, -1);
+    return raw.map((item) => BalanceAlertCacheSchema.parse(JSON.parse(item)));
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -233,7 +311,34 @@ export class WalletService {
   // Cache result for CACHE_TTL.tokens seconds
   // ─────────────────────────────────────────────────────────────────────────
   async getTokenBalances(address: string): Promise<TokenBalance[]> {
-    throw new Error('Not implemented');
+    if (!this.moralis.isAvailable()) {
+      this.logger.warn('Moralis not available — cannot fetch token balances');
+      return [];
+    }
+
+    const key = CACHE_KEYS.tokens(address);
+    const cached = await this.redis.get(key);
+
+    if (cached) {
+      return z.array(TokenBalanceCacheSchema).parse(JSON.parse(cached));
+    }
+
+    const res = await this.moralis.sdk.SolApi.account.getSPL({
+      address,
+      network: 'mainnet',
+    });
+
+    const tokens: TokenBalance[] = (res?.toJSON() ?? []).map((item: any) => ({
+      contractAddress: item.mint ?? '',
+      name: item.name ?? '',
+      symbol: item.symbol ?? '',
+      balance: item.amount ?? '0',
+      decimals: Number(item.decimals ?? 0),
+      network: this.network,
+    }));
+
+    await this.redis.set(key, JSON.stringify(tokens), CACHE_TTL.tokens);
+    return tokens;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -260,6 +365,29 @@ export class WalletService {
   // Cache result for CACHE_TTL.nfts seconds
   // ─────────────────────────────────────────────────────────────────────────
   async getNfts(address: string): Promise<NftItem[]> {
-    throw new Error('Not implemented');
+    if (!this.metaplex.isAvailable()) {
+      this.logger.warn('Metaplex not available — cannot fetch NFTs');
+      return [];
+    }
+
+    const key = CACHE_KEYS.nfts(address);
+    const cached = await this.redis.get(key);
+
+    if (cached) {
+      return z.array(NftItemCacheSchema).parse(JSON.parse(cached));
+    }
+
+    const owner = new PublicKey(address);
+    const allNfts = await this.metaplex.sdk.nfts().findAllByOwner({ owner });
+
+    const nfts: NftItem[] = allNfts.map((nft: any) => ({
+      mint: nft.mintAddress?.toBase58() ?? '',
+      name: nft.name ?? '',
+      symbol: nft.symbol ?? '',
+      network: this.network,
+    }));
+
+    await this.redis.set(key, JSON.stringify(nfts), CACHE_TTL.nfts);
+    return nfts;
   }
 }
