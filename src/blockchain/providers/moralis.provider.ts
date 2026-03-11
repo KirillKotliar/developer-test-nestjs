@@ -48,7 +48,7 @@ export class MoralisProvider implements OnModuleInit {
   evmChainId: string;
 
   /** Re-exported Moralis module for use in services */
-  readonly sdk = Moralis;
+  readonly sdk: typeof Moralis = Moralis;
 
   private initialized = false;
 
