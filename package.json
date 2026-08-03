@@ -30,11 +30,13 @@
     "nest-moralis": "^2.27.8",
     "reflect-metadata": "^0.1.13",
     "rxjs": "^7.8.1",
-    "web3": "^4.0.0"
+    "web3": "^4.0.0",
+    "zod": "^3.23.8"
   },
   "devDependencies": {
     "@nestjs/cli": "^10.0.0",
     "@nestjs/testing": "^10.0.0",
+    "@types/jest": "^30.0.0",
     "@types/node": "^20.0.0",
     "jest": "^29.0.0",
     "ts-jest": "^29.0.0",
